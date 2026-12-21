@@ -4,6 +4,10 @@ from enum import Enum
 
 ARP_TYPE = 2054
 ICMP_ECHO_REQUEST = 8
+ICMP_ECHO_REPLY = 0
+
+DEFAULT_LINUX_PING = bytes.fromhex("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334353637")
+DEFAULT_WINDOWS_PING = bytes.fromhex("6162636465666768696a6b6c6d6e6f7071727374757677616263646566676869")
 
 class AnalyzeNetwork:
 
@@ -13,6 +17,12 @@ class AnalyzeNetwork:
         CRLF = 1
         LF = 2
         CR = 3
+
+    class PING(Enum):
+        UNKNOWN = -1
+        MIX = 0
+        WINDOWS = 1
+        LINUX = 2
 
     @staticmethod
     def get_vendor(mac):
@@ -27,6 +37,9 @@ class AnalyzeNetwork:
 
     @staticmethod
     def analyze_raw_eol(data):
+        if len(data) == 56 and data[16:] == DEFAULT_LINUX_PING:
+            return AnalyzeNetwork.EOL.ONELINE
+
         if b"\r\n" in data:
             return AnalyzeNetwork.EOL.CRLF
         elif (b"\r" in data) and (b"\n" in data):
@@ -43,6 +56,16 @@ class AnalyzeNetwork:
             if (Ether in packet) and packet[Ether].type == ARP_TYPE:
                 self.mac_ip_dict[packet[Ether].src] = packet[ARP].psrc
 
+    def analyze_pings(self):
+        for packet in self.packets:
+            if ICMP not in packet:
+                continue
+
+            self.mac_ip_dict[packet[Ether].src] = packet[IP].src
+            self.mac_ip_dict[packet[Ether].dst] = packet[IP].dst
+
+
+
     def _is_mac_in_info(self, mac_addr):
         for entry in self.info:
             if entry["MAC"] == mac_addr:
@@ -53,6 +76,16 @@ class AnalyzeNetwork:
         for i in range(len(self.info)):
             if self.info[i]["MAC"] == mac_addr:
                 return i
+
+    @staticmethod
+    def match_ping_type(data):
+
+        if data == DEFAULT_WINDOWS_PING:
+            return AnalyzeNetwork.PING.WINDOWS
+        elif len(data) == 56 and data[16:] == DEFAULT_LINUX_PING:
+            return AnalyzeNetwork.PING.LINUX
+        else:
+            return AnalyzeNetwork.PING.UNKNOWN
 
     def update_info_entry(self, packet, mac_addr):
         mac_index = self.get_mac_in_info(mac_addr)
@@ -69,8 +102,14 @@ class AnalyzeNetwork:
                 elif eol != self.info[mac_index]["EOL"]:
                     self.info[mac_index]["EOL"] = AnalyzeNetwork.EOL.MIX
 
-    """ populates self.info
-        Should be called after self.analyze_arps() """
+            ping_type = self.match_ping_type(packet[Raw].load)
+            if (ping_type == AnalyzeNetwork.PING.WINDOWS) or (ping_type == AnalyzeNetwork.PING.LINUX):
+                if self.info[mac_index]["PING_TYPE"] == AnalyzeNetwork.PING.UNKNOWN:
+                    self.info[mac_index]["PING_TYPE"] = ping_type
+                elif self.info[mac_index]["PING_TYPE"] != ping_type:
+                    self.info[mac_index]["PING_TYPE"] = AnalyzeNetwork.PING.MIX
+
+    """ populates self.info """
     def packets_to_dict(self):
         for packet in self.packets:
             if Ether not in packet:
@@ -91,9 +130,12 @@ class AnalyzeNetwork:
                 ttls.add(packet[IP].ttl)
 
             eol = AnalyzeNetwork.EOL.ONELINE
+            ping_type = AnalyzeNetwork.PING.UNKNOWN
             if ICMP in packet and Raw in packet and packet[ICMP].type == ICMP_ECHO_REQUEST:
                 eol = self.analyze_raw_eol(packet[Raw].load)
-            self.info.append({"MAC": src_mac, "IP": ip, "VENDOR": self.get_vendor(src_mac), "TTLs": ttls, "EOL": eol})
+                ping_type = self.match_ping_type(packet[Raw].load)
+            
+            self.info.append({"MAC": src_mac, "IP": ip, "VENDOR": self.get_vendor(src_mac), "TTLs": ttls, "EOL": eol, "PING_TYPE": ping_type})
 
 
 
@@ -107,6 +149,7 @@ class AnalyzeNetwork:
         
         self.mac_ip_dict = {}
         self.analyze_arps()
+        self.analyze_pings()
 
         self.info = []
         self.packets_to_dict()
@@ -114,10 +157,8 @@ class AnalyzeNetwork:
     def get_ips(self):
         """returns a list of ip addresses (strings) that appear in the pcap"""
         result = set()
-        for packet in self.packets:
-            if IP in packet:
-                result.add(packet[IP].src)
-                result.add(packet[IP].dst)
+        for entry in self.mac_ip_dict.values():
+            result.add(entry)
 
         return list(result)
 
@@ -140,12 +181,12 @@ class AnalyzeNetwork:
                 if entry["MAC"] == mac:
                     return entry
         else:
-            return {"MAC": mac, "IP": "UNKNOWN", "VENDOR": self.get_vendor(mac), "TTLs": set(), "EOL": AnalyzeNetwork.EOL.ONELINE}
+            return {"MAC": mac, "IP": "UNKNOWN", "VENDOR": self.get_vendor(mac), "TTLs": set(), "EOL": AnalyzeNetwork.EOL.ONELINE, "PING_TYPE": AnalyzeNetwork.PING.UNKNOWN}
 
     def search_ip(self, ip):
         result = "UNKNOWN"
 
-        for mac in self.mac_ip_dict.keys:
+        for mac in self.mac_ip_dict.keys():
             if self.mac_ip_dict[mac] == ip:
                 result = mac
 
@@ -156,7 +197,7 @@ class AnalyzeNetwork:
         mac = self.search_ip(ip)
 
         if mac == "UNKNOWN":
-            return {"MAC": "UNKNOWN", "IP": ip, "VENDOR": "UNKNOWN", "TTLs": set(), "EOL": AnalyzeNetwork.EOL.ONELINE}
+            return {"MAC": "UNKNOWN", "IP": ip, "VENDOR": "UNKNOWN", "TTLs": set(), "EOL": AnalyzeNetwork.EOL.ONELINE, "PING_TYPE": AnalyzeNetwork.PING.UNKNOWN}
         else:
             return self.get_info_by_mac(mac)
 
@@ -175,10 +216,10 @@ class AnalyzeNetwork:
         if device_info["VENDOR"] == "Apple, Inc." or device_info["EOL"] == AnalyzeNetwork.EOL.CR:
             return ["iOS", "macOs"]
 
-        if device_info["EOL"] == AnalyzeNetwork.EOL.CRLF:
+        if device_info["EOL"] == AnalyzeNetwork.EOL.CRLF or device_info["PING_TYPE"] == AnalyzeNetwork.PING.LINUX:
             return "Linux"
 
-        if device_info["TTLs"] == {128} or device_info["EOL"] == AnalyzeNetwork.EOL.LF:
+        if device_info["TTLs"] == {128} or device_info["EOL"] == AnalyzeNetwork.EOL.LF or device_info["PING_TYPE"] == AnalyzeNetwork.PING.WINDOWS:
             return "Windows"
         
         elif device_info["TTLs"] == {64}:
